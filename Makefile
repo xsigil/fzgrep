@@ -1,22 +1,24 @@
-# Compiler and flags
-CC = gcc
-CFLAGS = -Wall -Wextra -O2
+CC       := gcc
+CFLAGS   := -Wall -Wextra -O3 -fopenmp
+SRC_DIR  := src
+BUILD_DIR:= build
+TARGET   := $(BUILD_DIR)/fzgrep
+SRCS     := $(SRC_DIR)/fzgrep.c
 
-# Target executable
-TARGET = fzgrep
+PREFIX   ?= $(HOME)/home-env-definitive
 
-# Source files
-SRC = fzgrep.c
+.PHONY: all clean install
 
-# Default rule: compile the program
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $(TARGET) $(SRC)
+$(TARGET): $(SRCS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $<
 
-# Clean rule: remove the compiled program
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
 clean:
-	rm -f $(TARGET)
+	rm -rf $(BUILD_DIR)
 
-.PHONY: all clean
-
+install: all
+	install -Dm755 $(TARGET) $(PREFIX)/bin/fzgrep
