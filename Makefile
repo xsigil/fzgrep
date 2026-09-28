@@ -7,7 +7,7 @@ SRCS     := $(SRC_DIR)/fzgrep.c
 
 PREFIX   ?= $(HOME)/home-env-definitive
 
-.PHONY: all clean install
+.PHONY: all clean install test
 
 all: $(TARGET)
 
@@ -22,3 +22,6 @@ clean:
 
 install: all
 	install -Dm755 $(TARGET) $(PREFIX)/bin/fzgrep
+
+test: all
+	@bash tests/test.sh
