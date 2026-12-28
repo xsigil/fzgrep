@@ -36,7 +36,7 @@ typedef struct {
 /*
  * Holds a matched line along with its surrounding context lines (-B and -A).
  * Storing context as LineItem arrays keeps line numbers intact for both
- * plain-text grep-style output and future JSONL output.
+ * plain-text grep-style output and JSONL output.
  */
 typedef struct {
     char line[MAX_LINE_LENGTH];
@@ -169,9 +169,69 @@ static void free_match_results(MatchResult *results, int match_count) {
     free(results);
 }
 
-void process_chunk(LineItem *items, int count, const char *pattern, double threshold,
+/*
+ * Prints a UTF-8 string escaped as a valid JSON string literal.
+ */
+static void print_json_string(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"':  fputs("\\\"", stdout); break;
+            case '\\': fputs("\\\\", stdout); break;
+            case '\b': fputs("\\b", stdout);  break;
+            case '\f': fputs("\\f", stdout);  break;
+            case '\n': fputs("\\n", stdout);  break;
+            case '\r': fputs("\\r", stdout);  break;
+            case '\t': fputs("\\t", stdout);  break;
+            default:
+                if (*p < 0x20) {
+                    printf("\\u%04x", *p);
+                } else {
+                    putchar(*p);
+                }
+                break;
+        }
+    }
+    putchar('"');
+}
+
+/*
+ * Prints a single MatchResult as one JSONL (newline-delimited JSON) line.
+ */
+static void print_match_json(const MatchResult *r, const char *filename,
+                             const char *pattern, int word_match) {
+    fputs("{\"file\":", stdout);
+    print_json_string(filename ? filename : "-");
+    printf(",\"line\":%zu", r->line_no);
+    if (word_match) {
+        printf(",\"col\":%zu,\"word\":%zu", r->col_no, r->word_no);
+    }
+    printf(",\"similarity\":%.4f,\"query\":", r->similarity);
+    print_json_string(pattern);
+    fputs(",\"text\":", stdout);
+    print_json_string(r->line);
+
+    fputs(",\"before\":[", stdout);
+    for (int b = 0; b < r->before_count; b++) {
+        if (b > 0) putchar(',');
+        printf("{\"line\":%zu,\"text\":", r->before[b].line_no);
+        print_json_string(r->before[b].text);
+        putchar('}');
+    }
+    fputs("],\"after\":[", stdout);
+    for (int a = 0; a < r->after_count; a++) {
+        if (a > 0) putchar(',');
+        printf("{\"line\":%zu,\"text\":", r->after[a].line_no);
+        print_json_string(r->after[a].text);
+        putchar('}');
+    }
+    fputs("]}\n", stdout);
+}
+
+void process_chunk(LineItem *items, int count, const char *filename,
+                   const char *pattern, double threshold,
                    int show_sim, int show_line_no, int word_match,
-                   int before_ctx, int after_ctx) {
+                   int before_ctx, int after_ctx, int json_output) {
     MatchResult *results = malloc(sizeof(MatchResult) * count);
     if (!results) return;
 
@@ -253,6 +313,11 @@ void process_chunk(LineItem *items, int count, const char *pattern, double thres
     int has_ctx = (before_ctx > 0 || after_ctx > 0);
 
     for (int i = 0; i < match_count; i++) {
+        if (json_output) {
+            print_match_json(&results[i], filename, pattern, word_match);
+            continue;
+        }
+
         if (has_ctx && i > 0) {
             printf("--\n");
         }
@@ -294,13 +359,14 @@ void process_chunk(LineItem *items, int count, const char *pattern, double thres
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-s] [-n] [-w] <pattern>\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-J] [-s] [-n] [-w] <pattern>\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (reads from stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
     fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
     fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
+    fprintf(stderr, "  -J           Output matches as JSONL (newline-delimited JSON)\n");
     fprintf(stderr, "  -s           Prefix output with similarity score\n");
     fprintf(stderr, "  -n           Prefix output with line number (with -w: line:col:word:)\n");
     fprintf(stderr, "  -w           Word match mode: check similarity against space-delimited words\n");
@@ -317,9 +383,10 @@ int main(int argc, char *argv[]) {
     int num_threads = 0;
     int before_ctx = 0;
     int after_ctx = 0;
+    int json_output = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:A:B:snwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:A:B:Jsnwh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -351,6 +418,9 @@ int main(int argc, char *argv[]) {
                     fprintf(stderr, "Error: Context lines (-B) must be a non-negative integer.\n");
                     return 1;
                 }
+                break;
+            case 'J':
+                json_output = 1;
                 break;
             case 's':
                 show_similarity = 1;
@@ -407,15 +477,17 @@ int main(int argc, char *argv[]) {
         count++;
 
         if (count == CHUNK_SIZE) {
-            process_chunk(items, count, compare_string, threshold, show_similarity,
-                          show_line_no, word_match, before_ctx, after_ctx);
+            process_chunk(items, count, filename, compare_string, threshold,
+                          show_similarity, show_line_no, word_match,
+                          before_ctx, after_ctx, json_output);
             count = 0;
         }
     }
 
     if (count > 0) {
-        process_chunk(items, count, compare_string, threshold, show_similarity,
-                      show_line_no, word_match, before_ctx, after_ctx);
+        process_chunk(items, count, filename, compare_string, threshold,
+                      show_similarity, show_line_no, word_match,
+                      before_ctx, after_ctx, json_output);
     }
 
     free(items);
