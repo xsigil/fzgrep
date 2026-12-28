@@ -97,6 +97,45 @@ assert_eq "Multi-thread execution (-j 4)" "item_12345" "$out"
 # Test 11: Invalid arguments
 assert_exit_code "Error on invalid threshold (>1.0)" 1 "$BIN" -t 1.5 "test"
 assert_exit_code "Error on invalid thread count (<=0)" 1 "$BIN" -j 0 "test"
+assert_exit_code "Error on negative -A context" 1 "$BIN" -A -1 "test"
+assert_exit_code "Error on negative -B context" 1 "$BIN" -B -1 "test"
+assert_exit_code "Error on negative -C context" 1 "$BIN" -C -1 "test"
+
+# Test 12: Context after (-A) with line numbers
+out=$(echo -e "line1\napple\nline3\nline4" | "$BIN" -n -A 2 -t 1.0 "apple")
+expected=$'2:apple\n3-line3\n4-line4'
+assert_eq "After context (-A 2 -n)" "$expected" "$out"
+
+# Test 13: Context before (-B) with line numbers
+out=$(echo -e "line1\nline2\napple\nline4" | "$BIN" -n -B 2 -t 1.0 "apple")
+expected=$'1-line1\n2-line2\n3:apple'
+assert_eq "Before context (-B 2 -n)" "$expected" "$out"
+
+# Test 14: Combined context (-C) with multiple matches and '--' separator
+out=$(echo -e "a\nb\napple\nc\nd\nappl\ne" | "$BIN" -n -C 1 -t 0.7 "apple")
+expected=$'2-b\n3:apple\n4-c\n--\n5-d\n6:appl\n7-e'
+assert_eq "Combined context (-C 1 -n) with separator" "$expected" "$out"
+
+# Test 15: Context override (-C followed by -A)
+out=$(echo -e "l1\nl2\napple\nl4\nl5" | "$BIN" -n -C 1 -A 2 -t 1.0 "apple")
+expected=$'2-l2\n3:apple\n4-l4\n5-l5'
+assert_eq "Context override (-C 1 -A 2 -n)" "$expected" "$out"
+
+# Test 16: JSONL output (-J) from stdin with context
+out=$(echo -e "before\napple\nafter" | "$BIN" -J -C 1 -t 1.0 "apple")
+expected='{"file":"-","line":2,"similarity":1.0000,"query":"apple","text":"apple","before":[{"line":1,"text":"before"}],"after":[{"line":3,"text":"after"}]}'
+assert_eq "JSONL output (-J -C 1) from stdin" "$expected" "$out"
+
+# Test 17: JSONL output (-J) from file (-f) with word match (-w)
+echo "hello everyone" > "$TMP_DIR/word.txt"
+out=$("$BIN" -f "$TMP_DIR/word.txt" -J -w -t 0.3 "eve")
+expected="{\"file\":\"$TMP_DIR/word.txt\",\"line\":1,\"col\":7,\"word\":2,\"similarity\":0.3750,\"query\":\"eve\",\"text\":\"hello everyone\",\"before\":[],\"after\":[]}"
+assert_eq "JSONL output (-J -w -f)" "$expected" "$out"
+
+# Test 18: JSONL escaping for quotes, backslashes, and tabs
+out=$(printf 'say "hi" \\ \t\n' | "$BIN" -J -t 1.0 $'say "hi" \\ \t')
+expected='{"file":"-","line":1,"similarity":1.0000,"query":"say \"hi\" \\ \t","text":"say \"hi\" \\ \t","before":[],"after":[]}'
+assert_eq "JSONL escaping (-J)" "$expected" "$out"
 
 echo "================================="
 echo -e "Results: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
