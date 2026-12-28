@@ -33,12 +33,23 @@ typedef struct {
     size_t line_no;
 } LineItem;
 
+/*
+ * Holds a matched line along with its surrounding context lines (-B and -A).
+ * Storing context as LineItem arrays keeps line numbers intact for both
+ * plain-text grep-style output and future JSONL output.
+ */
 typedef struct {
     char line[MAX_LINE_LENGTH];
     double similarity;
     size_t line_no;
     size_t col_no;
     size_t word_no;
+
+    LineItem *before;
+    int before_count;
+
+    LineItem *after;
+    int after_count;
 } MatchResult;
 
 typedef struct {
@@ -147,8 +158,20 @@ int compare_results(const void *a, const void *b) {
     return strcmp(ra->line, rb->line);
 }
 
+/*
+ * Frees dynamically allocated context arrays inside a MatchResult array.
+ */
+static void free_match_results(MatchResult *results, int match_count) {
+    for (int i = 0; i < match_count; i++) {
+        free(results[i].before);
+        free(results[i].after);
+    }
+    free(results);
+}
+
 void process_chunk(LineItem *items, int count, const char *pattern, double threshold,
-                   int show_sim, int show_line_no, int word_match) {
+                   int show_sim, int show_line_no, int word_match,
+                   int before_ctx, int after_ctx) {
     MatchResult *results = malloc(sizeof(MatchResult) * count);
     if (!results) return;
 
@@ -176,11 +199,41 @@ void process_chunk(LineItem *items, int count, const char *pattern, double thres
                 }
 
                 if (sim >= threshold) {
-                    snprintf(local_results[local_count].line, MAX_LINE_LENGTH, "%s", items[i].text);
-                    local_results[local_count].similarity = sim;
-                    local_results[local_count].line_no = items[i].line_no;
-                    local_results[local_count].col_no = col_no;
-                    local_results[local_count].word_no = word_no;
+                    MatchResult *mr = &local_results[local_count];
+                    snprintf(mr->line, MAX_LINE_LENGTH, "%s", items[i].text);
+                    mr->similarity = sim;
+                    mr->line_no = items[i].line_no;
+                    mr->col_no = col_no;
+                    mr->word_no = word_no;
+
+                    // Capture -B (before) context within the current chunk
+                    mr->before = NULL;
+                    mr->before_count = 0;
+                    if (before_ctx > 0 && i > 0) {
+                        int start = i - before_ctx;
+                        if (start < 0) start = 0;
+                        int n = i - start;
+                        mr->before = malloc(sizeof(LineItem) * n);
+                        if (mr->before) {
+                            memcpy(mr->before, &items[start], sizeof(LineItem) * n);
+                            mr->before_count = n;
+                        }
+                    }
+
+                    // Capture -A (after) context within the current chunk
+                    mr->after = NULL;
+                    mr->after_count = 0;
+                    if (after_ctx > 0 && i + 1 < count) {
+                        int end = i + 1 + after_ctx;
+                        if (end > count) end = count;
+                        int n = end - (i + 1);
+                        mr->after = malloc(sizeof(LineItem) * n);
+                        if (mr->after) {
+                            memcpy(mr->after, &items[i + 1], sizeof(LineItem) * n);
+                            mr->after_count = n;
+                        }
+                    }
+
                     local_count++;
                 }
             }
@@ -197,7 +250,23 @@ void process_chunk(LineItem *items, int count, const char *pattern, double thres
 
     qsort(results, match_count, sizeof(MatchResult), compare_results);
 
+    int has_ctx = (before_ctx > 0 || after_ctx > 0);
+
     for (int i = 0; i < match_count; i++) {
+        if (has_ctx && i > 0) {
+            printf("--\n");
+        }
+
+        // Print -B context lines
+        for (int b = 0; b < results[i].before_count; b++) {
+            if (show_line_no) {
+                printf("%zu-%s\n", results[i].before[b].line_no, results[i].before[b].text);
+            } else {
+                printf("%s\n", results[i].before[b].text);
+            }
+        }
+
+        // Print matched line
         if (show_sim) {
             printf("%.2f\t", results[i].similarity);
         }
@@ -210,17 +279,28 @@ void process_chunk(LineItem *items, int count, const char *pattern, double thres
         } else {
             printf("%s\n", results[i].line);
         }
+
+        // Print -A context lines
+        for (int a = 0; a < results[i].after_count; a++) {
+            if (show_line_no) {
+                printf("%zu-%s\n", results[i].after[a].line_no, results[i].after[a].text);
+            } else {
+                printf("%s\n", results[i].after[a].text);
+            }
+        }
     }
 
-    free(results);
+    free_match_results(results, match_count);
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-s] [-n] [-w] <pattern>\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-s] [-n] [-w] <pattern>\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (reads from stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
+    fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
+    fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
     fprintf(stderr, "  -s           Prefix output with similarity score\n");
     fprintf(stderr, "  -n           Prefix output with line number (with -w: line:col:word:)\n");
     fprintf(stderr, "  -w           Word match mode: check similarity against space-delimited words\n");
@@ -235,9 +315,11 @@ int main(int argc, char *argv[]) {
     int show_line_no = 0;
     int word_match = 0;
     int num_threads = 0;
+    int before_ctx = 0;
+    int after_ctx = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:snwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:A:B:snwh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -253,6 +335,20 @@ int main(int argc, char *argv[]) {
                 num_threads = atoi(optarg);
                 if (num_threads <= 0) {
                     fprintf(stderr, "Error: Thread count must be a positive integer.\n");
+                    return 1;
+                }
+                break;
+            case 'A':
+                after_ctx = atoi(optarg);
+                if (after_ctx < 0) {
+                    fprintf(stderr, "Error: Context lines (-A) must be a non-negative integer.\n");
+                    return 1;
+                }
+                break;
+            case 'B':
+                before_ctx = atoi(optarg);
+                if (before_ctx < 0) {
+                    fprintf(stderr, "Error: Context lines (-B) must be a non-negative integer.\n");
                     return 1;
                 }
                 break;
@@ -311,13 +407,15 @@ int main(int argc, char *argv[]) {
         count++;
 
         if (count == CHUNK_SIZE) {
-            process_chunk(items, count, compare_string, threshold, show_similarity, show_line_no, word_match);
+            process_chunk(items, count, compare_string, threshold, show_similarity,
+                          show_line_no, word_match, before_ctx, after_ctx);
             count = 0;
         }
     }
 
     if (count > 0) {
-        process_chunk(items, count, compare_string, threshold, show_similarity, show_line_no, word_match);
+        process_chunk(items, count, compare_string, threshold, show_similarity,
+                      show_line_no, word_match, before_ctx, after_ctx);
     }
 
     free(items);
