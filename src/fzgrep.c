@@ -1,6 +1,6 @@
 /*
  * fzgrep - A lightweight OpenMP-parallelized fuzzy line matcher
- * Copyright (C) 2026 Your Name <your.email@example.com>
+ * Copyright (C) 2026 Masahiro Sugaya <xsigil@section-9.sh>
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -27,6 +27,7 @@
 
 #define MAX_LINE_LENGTH 2048
 #define CHUNK_SIZE 8192
+#define MAX_DELIMS 64
 
 typedef struct {
     char text[MAX_LINE_LENGTH];
@@ -108,18 +109,41 @@ double levenshtein_similarity(const char *str1, const char *str2) {
 }
 
 /*
- * Splits the line into tokens, finds the maximum similarity,
- * and records the 1-based column position and word index.
+ * Returns the length of a delimiter matching at line[i], or 0 if none match.
  */
-WordMatchInfo tokenized_similarity(const char *pattern, const char *line) {
+static size_t match_delim(const char *line, size_t len, size_t i,
+                          const char *const *delims, int delim_count) {
+    for (int d = 0; d < delim_count; d++) {
+        size_t dl = strlen(delims[d]);
+        if (dl > 0 && i + dl <= len && memcmp(&line[i], delims[d], dl) == 0) {
+            return dl;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Splits the line into tokens using one or more delimiter strings (or ASCII
+ * whitespace if delim_count == 0), finds the maximum similarity, and
+ * records the 1-based column position (byte offset) and word/field index.
+ */
+WordMatchInfo tokenized_similarity(const char *pattern, const char *line,
+                                   const char *const *delims, int delim_count) {
     WordMatchInfo best = {0.0, 1, 1};
     size_t word_idx = 0;
     size_t i = 0;
     size_t len = strlen(line);
 
     while (i < len) {
-        while (i < len && (line[i] == ' ' || line[i] == '\t')) {
-            i++;
+        if (delim_count == 0) {
+            while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+                i++;
+            }
+        } else {
+            size_t dl;
+            while (i < len && (dl = match_delim(line, len, i, delims, delim_count)) > 0) {
+                i += dl;
+            }
         }
         if (i >= len) break;
 
@@ -127,8 +151,14 @@ WordMatchInfo tokenized_similarity(const char *pattern, const char *line) {
         word_idx++;
 
         size_t start = i;
-        while (i < len && line[i] != ' ' && line[i] != '\t') {
-            i++;
+        if (delim_count == 0) {
+            while (i < len && line[i] != ' ' && line[i] != '\t') {
+                i++;
+            }
+        } else {
+            while (i < len && match_delim(line, len, i, delims, delim_count) == 0) {
+                i++;
+            }
         }
         size_t token_len = i - start;
 
@@ -231,7 +261,8 @@ static void print_match_json(const MatchResult *r, const char *filename,
 void process_chunk(LineItem *items, int count, const char *filename,
                    const char *pattern, double threshold,
                    int show_sim, int show_line_no, int show_filename,
-                   int word_match, int before_ctx, int after_ctx,
+                   int word_match, const char *const *delims, int delim_count,
+                   int before_ctx, int after_ctx,
                    int json_output, int *printed_any) {
     MatchResult *results = malloc(sizeof(MatchResult) * count);
     if (!results) return;
@@ -251,7 +282,7 @@ void process_chunk(LineItem *items, int count, const char *filename,
                 size_t word_no = 1;
 
                 if (word_match) {
-                    WordMatchInfo info = tokenized_similarity(pattern, items[i].text);
+                    WordMatchInfo info = tokenized_similarity(pattern, items[i].text, delims, delim_count);
                     sim = info.similarity;
                     col_no = info.col_no;
                     word_no = info.word_no;
@@ -374,7 +405,8 @@ void process_chunk(LineItem *items, int count, const char *filename,
 
 int process_file(const char *filename, const char *pattern, double threshold,
                  int show_sim, int show_line_no, int show_filename,
-                 int word_match, int before_ctx, int after_ctx,
+                 int word_match, const char *const *delims, int delim_count,
+                 int before_ctx, int after_ctx,
                  int json_output, int *printed_any) {
     FILE *fp = filename ? fopen(filename, "r") : stdin;
     if (!fp) {
@@ -406,7 +438,7 @@ int process_file(const char *filename, const char *pattern, double threshold,
         if (count == CHUNK_SIZE) {
             process_chunk(items, count, filename, pattern, threshold,
                           show_sim, show_line_no, show_filename,
-                          word_match, before_ctx, after_ctx,
+                          word_match, delims, delim_count, before_ctx, after_ctx,
                           json_output, printed_any);
             count = 0;
         }
@@ -415,7 +447,7 @@ int process_file(const char *filename, const char *pattern, double threshold,
     if (count > 0) {
         process_chunk(items, count, filename, pattern, threshold,
                       show_sim, show_line_no, show_filename,
-                      word_match, before_ctx, after_ctx,
+                      word_match, delims, delim_count, before_ctx, after_ctx,
                       json_output, printed_any);
     }
 
@@ -425,17 +457,18 @@ int process_file(const char *filename, const char *pattern, double threshold,
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern> [file...]\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-d delim]... [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern> [file...]\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (may also be passed as trailing arguments; reads stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
+    fprintf(stderr, "  -d <string>  Delimiter string for field-level matching (repeatable, supports UTF-8; implies -w)\n");
     fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
     fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
     fprintf(stderr, "  -C <int>     Print NUM lines of output context (sets both -A and -B)\n");
     fprintf(stderr, "  -J           Output matches as JSONL (newline-delimited JSON)\n");
     fprintf(stderr, "  -s           Prefix output with similarity score\n");
-    fprintf(stderr, "  -n           Prefix output with line number (with -w: line:col:word:)\n");
+    fprintf(stderr, "  -n           Prefix output with line number (with -w/-d: line:col:word:)\n");
     fprintf(stderr, "  -w           Word match mode: check similarity against space-delimited words\n");
     fprintf(stderr, "  -h           Show this help message\n");
 }
@@ -447,13 +480,15 @@ int main(int argc, char *argv[]) {
     int show_similarity = 0;
     int show_line_no = 0;
     int word_match = 0;
+    const char *delims[MAX_DELIMS];
+    int delim_count = 0;
     int num_threads = 0;
     int before_ctx = 0;
     int after_ctx = 0;
     int json_output = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:A:B:C:Jsnwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:d:A:B:C:Jsnwh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -471,6 +506,22 @@ int main(int argc, char *argv[]) {
                     fprintf(stderr, "Error: Thread count must be a positive integer.\n");
                     return 1;
                 }
+                break;
+            case 'd':
+                if (optarg[0] == '\0') {
+                    fprintf(stderr, "Error: Delimiter (-d) must not be empty.\n");
+                    return 1;
+                }
+                if (delim_count >= MAX_DELIMS) {
+                    fprintf(stderr, "Error: Too many delimiters (max %d).\n", MAX_DELIMS);
+                    return 1;
+                }
+                if (strcmp(optarg, "\\t") == 0) {
+                    delims[delim_count++] = "\t";
+                } else {
+                    delims[delim_count++] = optarg;
+                }
+                word_match = 1;
                 break;
             case 'A':
                 after_ctx = atoi(optarg);
@@ -536,13 +587,13 @@ int main(int argc, char *argv[]) {
     if (total_files == 0) {
         exit_code = process_file(NULL, compare_string, threshold,
                                  show_similarity, show_line_no, 0,
-                                 word_match, before_ctx, after_ctx,
+                                 word_match, delims, delim_count, before_ctx, after_ctx,
                                  json_output, &printed_any);
     } else {
         if (flag_filename) {
             if (process_file(flag_filename, compare_string, threshold,
                              show_similarity, show_line_no, show_filename,
-                             word_match, before_ctx, after_ctx,
+                             word_match, delims, delim_count, before_ctx, after_ctx,
                              json_output, &printed_any) != 0) {
                 exit_code = 1;
             }
@@ -550,7 +601,7 @@ int main(int argc, char *argv[]) {
         for (int i = optind; i < argc; i++) {
             if (process_file(argv[i], compare_string, threshold,
                              show_similarity, show_line_no, show_filename,
-                             word_match, before_ctx, after_ctx,
+                             word_match, delims, delim_count, before_ctx, after_ctx,
                              json_output, &printed_any) != 0) {
                 exit_code = 1;
             }

@@ -100,6 +100,7 @@ assert_exit_code "Error on invalid thread count (<=0)" 1 "$BIN" -j 0 "test"
 assert_exit_code "Error on negative -A context" 1 "$BIN" -A -1 "test"
 assert_exit_code "Error on negative -B context" 1 "$BIN" -B -1 "test"
 assert_exit_code "Error on negative -C context" 1 "$BIN" -C -1 "test"
+assert_exit_code "Error on empty delimiter (-d '')" 1 "$BIN" -d "" "test"
 
 # Test 12: Context after (-A) with line numbers
 out=$(echo -e "line1\napple\nline3\nline4" | "$BIN" -n -A 2 -t 1.0 "apple")
@@ -136,6 +137,37 @@ assert_eq "JSONL output (-J -w -f)" "$expected" "$out"
 out=$(printf 'say "hi" \\ \t\n' | "$BIN" -J -t 1.0 $'say "hi" \\ \t')
 expected='{"file":"-","line":1,"similarity":1.0000,"query":"say \"hi\" \\ \t","text":"say \"hi\" \\ \t","before":[],"after":[]}'
 assert_eq "JSONL escaping (-J)" "$expected" "$out"
+
+# Test 19: Multiple files with filename prefix (-n)
+echo -e "foo\napple" > "$TMP_DIR/m1.txt"
+echo -e "aple\nbar" > "$TMP_DIR/m2.txt"
+out=$("$BIN" -n -t 0.7 "apple" "$TMP_DIR/m1.txt" "$TMP_DIR/m2.txt")
+expected="$TMP_DIR/m1.txt:2:apple"$'\n'"$TMP_DIR/m2.txt:1:aple"
+assert_eq "Multiple files with filename prefix (-n)" "$expected" "$out"
+
+
+# Test 20: Multiple files with JSONL output (-J)
+out=$("$BIN" -J -t 0.7 "apple" "$TMP_DIR/m1.txt" "$TMP_DIR/m2.txt")
+expected="{\"file\":\"$TMP_DIR/m1.txt\",\"line\":2,\"similarity\":1.0000,\"query\":\"apple\",\"text\":\"apple\",\"before\":[],\"after\":[]}"$'\n'"{\"file\":\"$TMP_DIR/m2.txt\",\"line\":1,\"similarity\":0.8000,\"query\":\"apple\",\"text\":\"aple\",\"before\":[],\"after\":[]}"
+assert_eq "Multiple files with JSONL output (-J)" "$expected" "$out"
+
+# Test 21: Single ASCII delimiter (-d ",") for CSV matching
+out=$(echo "1,aple,100" | "$BIN" -d "," -n -t 0.7 "apple")
+assert_eq "Single delimiter CSV (-d ',' -n)" "1:3:2:1,aple,100" "$out"
+
+# Test 22: Tab delimiter (-d '\t') for TSV matching with JSONL
+out=$(printf "id\taple\t100\n" | "$BIN" -d '\t' -J -t 0.7 "apple")
+expected='{"file":"-","line":1,"col":4,"word":2,"similarity":0.8000,"query":"apple","text":"id\taple\t100","before":[],"after":[]}'
+assert_eq "Tab delimiter TSV (-d '\t' -J)" "$expected" "$out"
+
+# Test 23: Multiple UTF-8 delimiters for Japanese particle splitting
+out=$(echo "本日は株会社EXAMPLEの担当者と会議で会った。" | "$BIN" -d "、" -d "。" -d "は" -d "の" -d "と" -d "で" -J -t 0.3 "株式会社")
+expected='{"file":"-","line":1,"col":10,"word":2,"similarity":0.3750,"query":"株式会社","text":"本日は株会社EXAMPLEの担当者と会議で会った。","before":[],"after":[]}'
+assert_eq "Multiple UTF-8 delimiters (-d repeatable -J)" "$expected" "$out"
+
+# Test 24: Multi-character delimiter (-d "::")
+out=$(echo "alpha::aple::gamma" | "$BIN" -d "::" -n -t 0.7 "apple")
+assert_eq "Multi-character delimiter (-d '::' -n)" "1:8:2:alpha::aple::gamma" "$out"
 
 echo "================================="
 echo -e "Results: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
