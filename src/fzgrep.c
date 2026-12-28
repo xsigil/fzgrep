@@ -230,8 +230,9 @@ static void print_match_json(const MatchResult *r, const char *filename,
 
 void process_chunk(LineItem *items, int count, const char *filename,
                    const char *pattern, double threshold,
-                   int show_sim, int show_line_no, int word_match,
-                   int before_ctx, int after_ctx, int json_output) {
+                   int show_sim, int show_line_no, int show_filename,
+                   int word_match, int before_ctx, int after_ctx,
+                   int json_output, int *printed_any) {
     MatchResult *results = malloc(sizeof(MatchResult) * count);
     if (!results) return;
 
@@ -311,19 +312,24 @@ void process_chunk(LineItem *items, int count, const char *filename,
     qsort(results, match_count, sizeof(MatchResult), compare_results);
 
     int has_ctx = (before_ctx > 0 || after_ctx > 0);
+    const char *disp_file = filename ? filename : "-";
 
     for (int i = 0; i < match_count; i++) {
         if (json_output) {
             print_match_json(&results[i], filename, pattern, word_match);
+            *printed_any = 1;
             continue;
         }
 
-        if (has_ctx && i > 0) {
+        if (has_ctx && *printed_any) {
             printf("--\n");
         }
 
         // Print -B context lines
         for (int b = 0; b < results[i].before_count; b++) {
+            if (show_filename) {
+                printf("%s-", disp_file);
+            }
             if (show_line_no) {
                 printf("%zu-%s\n", results[i].before[b].line_no, results[i].before[b].text);
             } else {
@@ -334,6 +340,9 @@ void process_chunk(LineItem *items, int count, const char *filename,
         // Print matched line
         if (show_sim) {
             printf("%.2f\t", results[i].similarity);
+        }
+        if (show_filename) {
+            printf("%s:", disp_file);
         }
         if (show_line_no) {
             if (word_match) {
@@ -347,22 +356,79 @@ void process_chunk(LineItem *items, int count, const char *filename,
 
         // Print -A context lines
         for (int a = 0; a < results[i].after_count; a++) {
+            if (show_filename) {
+                printf("%s-", disp_file);
+            }
             if (show_line_no) {
                 printf("%zu-%s\n", results[i].after[a].line_no, results[i].after[a].text);
             } else {
                 printf("%s\n", results[i].after[a].text);
             }
         }
+
+        *printed_any = 1;
     }
 
     free_match_results(results, match_count);
 }
 
+int process_file(const char *filename, const char *pattern, double threshold,
+                 int show_sim, int show_line_no, int show_filename,
+                 int word_match, int before_ctx, int after_ctx,
+                 int json_output, int *printed_any) {
+    FILE *fp = filename ? fopen(filename, "r") : stdin;
+    if (!fp) {
+        fprintf(stderr, "Failed to open '%s': ", filename ? filename : "stdin");
+        perror("");
+        return 1;
+    }
+
+    LineItem *items = malloc(sizeof(LineItem) * CHUNK_SIZE);
+    if (!items) {
+        fprintf(stderr, "Error: Failed to allocate chunk buffer.\n");
+        if (filename) fclose(fp);
+        return 1;
+    }
+
+    int count = 0;
+    size_t current_line_no = 0;
+    char buffer[MAX_LINE_LENGTH];
+
+    while (fgets(buffer, sizeof(buffer), fp)) {
+        current_line_no++;
+        buffer[strcspn(buffer, "\r\n")] = 0;
+        if (buffer[0] == '\0') continue;
+
+        snprintf(items[count].text, MAX_LINE_LENGTH, "%s", buffer);
+        items[count].line_no = current_line_no;
+        count++;
+
+        if (count == CHUNK_SIZE) {
+            process_chunk(items, count, filename, pattern, threshold,
+                          show_sim, show_line_no, show_filename,
+                          word_match, before_ctx, after_ctx,
+                          json_output, printed_any);
+            count = 0;
+        }
+    }
+
+    if (count > 0) {
+        process_chunk(items, count, filename, pattern, threshold,
+                      show_sim, show_line_no, show_filename,
+                      word_match, before_ctx, after_ctx,
+                      json_output, printed_any);
+    }
+
+    free(items);
+    if (filename) fclose(fp);
+    return 0;
+}
+
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern>\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern> [file...]\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
-    fprintf(stderr, "  -f <file>    Input file path (reads from stdin if omitted)\n");
+    fprintf(stderr, "  -f <file>    Input file path (may also be passed as trailing arguments; reads stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
     fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
     fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
@@ -376,7 +442,7 @@ void print_usage(const char *prog) {
 
 int main(int argc, char *argv[]) {
     const char *compare_string = NULL;
-    const char *filename = NULL;
+    const char *flag_filename = NULL;
     double threshold = 0.6;
     int show_similarity = 0;
     int show_line_no = 0;
@@ -397,7 +463,7 @@ int main(int argc, char *argv[]) {
                 }
                 break;
             case 'f':
-                filename = optarg;
+                flag_filename = optarg;
                 break;
             case 'j':
                 num_threads = atoi(optarg);
@@ -455,53 +521,41 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     }
-    compare_string = argv[optind];
+    compare_string = argv[optind++];
 
     if (num_threads > 0) {
         omp_set_num_threads(num_threads);
     }
 
-    FILE *fp = filename ? fopen(filename, "r") : stdin;
-    if (!fp) {
-        perror("Failed to open input");
-        return 1;
-    }
+    int extra_files = argc - optind;
+    int total_files = (flag_filename ? 1 : 0) + extra_files;
+    int show_filename = (total_files > 1);
+    int printed_any = 0;
+    int exit_code = 0;
 
-    LineItem *items = malloc(sizeof(LineItem) * CHUNK_SIZE);
-    if (!items) {
-        fprintf(stderr, "Error: Failed to allocate chunk buffer.\n");
-        if (filename) fclose(fp);
-        return 1;
-    }
-
-    int count = 0;
-    size_t current_line_no = 0;
-    char buffer[MAX_LINE_LENGTH];
-
-    while (fgets(buffer, sizeof(buffer), fp)) {
-        current_line_no++;
-        buffer[strcspn(buffer, "\r\n")] = 0;
-        if (buffer[0] == '\0') continue;
-
-        snprintf(items[count].text, MAX_LINE_LENGTH, "%s", buffer);
-        items[count].line_no = current_line_no;
-        count++;
-
-        if (count == CHUNK_SIZE) {
-            process_chunk(items, count, filename, compare_string, threshold,
-                          show_similarity, show_line_no, word_match,
-                          before_ctx, after_ctx, json_output);
-            count = 0;
+    if (total_files == 0) {
+        exit_code = process_file(NULL, compare_string, threshold,
+                                 show_similarity, show_line_no, 0,
+                                 word_match, before_ctx, after_ctx,
+                                 json_output, &printed_any);
+    } else {
+        if (flag_filename) {
+            if (process_file(flag_filename, compare_string, threshold,
+                             show_similarity, show_line_no, show_filename,
+                             word_match, before_ctx, after_ctx,
+                             json_output, &printed_any) != 0) {
+                exit_code = 1;
+            }
+        }
+        for (int i = optind; i < argc; i++) {
+            if (process_file(argv[i], compare_string, threshold,
+                             show_similarity, show_line_no, show_filename,
+                             word_match, before_ctx, after_ctx,
+                             json_output, &printed_any) != 0) {
+                exit_code = 1;
+            }
         }
     }
 
-    if (count > 0) {
-        process_chunk(items, count, filename, compare_string, threshold,
-                      show_similarity, show_line_no, word_match,
-                      before_ctx, after_ctx, json_output);
-    }
-
-    free(items);
-    if (filename) fclose(fp);
-    return 0;
+    return exit_code;
 }
