@@ -34,7 +34,7 @@ typedef struct {
 } LineItem;
 
 /*
- * Holds a matched line along with its surrounding context lines (-B and -A).
+ * Holds a matched line along with its surrounding context lines (-B, -A, -C).
  * Storing context as LineItem arrays keeps line numbers intact for both
  * plain-text grep-style output and JSONL output.
  */
@@ -170,7 +170,7 @@ static void free_match_results(MatchResult *results, int match_count) {
 }
 
 /*
- * Prints a UTF-8 string escaped as a valid JSON string literal.
+ * Prints a UTF-8 string properly escaped as a JSON string literal.
  */
 static void print_json_string(const char *s) {
     putchar('"');
@@ -196,7 +196,7 @@ static void print_json_string(const char *s) {
 }
 
 /*
- * Prints a single MatchResult as one JSONL (newline-delimited JSON) line.
+ * Outputs a single MatchResult as one JSONL line.
  */
 static void print_match_json(const MatchResult *r, const char *filename,
                              const char *pattern, int word_match) {
@@ -359,13 +359,14 @@ void process_chunk(LineItem *items, int count, const char *filename,
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-J] [-s] [-n] [-w] <pattern>\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern>\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (reads from stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
     fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
     fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
+    fprintf(stderr, "  -C <int>     Print NUM lines of output context (sets both -A and -B)\n");
     fprintf(stderr, "  -J           Output matches as JSONL (newline-delimited JSON)\n");
     fprintf(stderr, "  -s           Prefix output with similarity score\n");
     fprintf(stderr, "  -n           Prefix output with line number (with -w: line:col:word:)\n");
@@ -386,7 +387,7 @@ int main(int argc, char *argv[]) {
     int json_output = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:A:B:Jsnwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:A:B:C:Jsnwh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -419,6 +420,16 @@ int main(int argc, char *argv[]) {
                     return 1;
                 }
                 break;
+            case 'C': {
+                int ctx = atoi(optarg);
+                if (ctx < 0) {
+                    fprintf(stderr, "Error: Context lines (-C) must be a non-negative integer.\n");
+                    return 1;
+                }
+                before_ctx = ctx;
+                after_ctx = ctx;
+                break;
+            }
             case 'J':
                 json_output = 1;
                 break;
