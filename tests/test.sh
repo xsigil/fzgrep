@@ -101,6 +101,7 @@ assert_exit_code "Error on negative -A context" 1 "$BIN" -A -1 "test"
 assert_exit_code "Error on negative -B context" 1 "$BIN" -B -1 "test"
 assert_exit_code "Error on negative -C context" 1 "$BIN" -C -1 "test"
 assert_exit_code "Error on empty delimiter (-d '')" 1 "$BIN" -d "" "test"
+assert_exit_code "Error on empty pattern (-e '')" 1 "$BIN" -e ""
 
 # Test 12: Context after (-A) with line numbers
 out=$(echo -e "line1\napple\nline3\nline4" | "$BIN" -n -A 2 -t 1.0 "apple")
@@ -145,7 +146,6 @@ out=$("$BIN" -n -t 0.7 "apple" "$TMP_DIR/m1.txt" "$TMP_DIR/m2.txt")
 expected="$TMP_DIR/m1.txt:2:apple"$'\n'"$TMP_DIR/m2.txt:1:aple"
 assert_eq "Multiple files with filename prefix (-n)" "$expected" "$out"
 
-
 # Test 20: Multiple files with JSONL output (-J)
 out=$("$BIN" -J -t 0.7 "apple" "$TMP_DIR/m1.txt" "$TMP_DIR/m2.txt")
 expected="{\"file\":\"$TMP_DIR/m1.txt\",\"line\":2,\"similarity\":1.0000,\"query\":\"apple\",\"text\":\"apple\",\"before\":[],\"after\":[]}"$'\n'"{\"file\":\"$TMP_DIR/m2.txt\",\"line\":1,\"similarity\":0.8000,\"query\":\"apple\",\"text\":\"aple\",\"before\":[],\"after\":[]}"
@@ -168,6 +168,18 @@ assert_eq "Multiple UTF-8 delimiters (-d repeatable -J)" "$expected" "$out"
 # Test 24: Multi-character delimiter (-d "::")
 out=$(echo "alpha::aple::gamma" | "$BIN" -d "::" -n -t 0.7 "apple")
 assert_eq "Multi-character delimiter (-d '::' -n)" "1:8:2:alpha::aple::gamma" "$out"
+
+# Test 25: Multiple patterns (-e) with Japanese corporate variants and JSONL
+out=$(printf "株式会社 サンプル\n(株) テスト\n関係ない行\n" | "$BIN" -e "株式会社" -e "(株)" -d " " -J -t 0.8)
+expected='{"file":"-","line":2,"col":1,"word":1,"similarity":1.0000,"query":"(株)","text":"(株) テスト","before":[],"after":[]}'$'\n''{"file":"-","line":1,"col":1,"word":1,"similarity":1.0000,"query":"株式会社","text":"株式会社 サンプル","before":[],"after":[]}'
+assert_eq "Multiple patterns (-e) Japanese variants (-J)" "$expected" "$out"
+
+# Test 26: Multiple patterns (-e) treat positional args as input files
+echo -e "所在地\nother" > "$TMP_DIR/e1.txt"
+echo -e "none\nAddress" > "$TMP_DIR/e2.txt"
+out=$("$BIN" -e "所在地" -e "Address" -n -t 1.0 "$TMP_DIR/e1.txt" "$TMP_DIR/e2.txt")
+expected="$TMP_DIR/e1.txt:1:所在地"$'\n'"$TMP_DIR/e2.txt:2:Address"
+assert_eq "Multiple patterns (-e) with positional files (-n)" "$expected" "$out"
 
 echo "================================="
 echo -e "Results: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"

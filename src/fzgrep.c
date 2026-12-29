@@ -28,6 +28,7 @@
 #define MAX_LINE_LENGTH 2048
 #define CHUNK_SIZE 8192
 #define MAX_DELIMS 64
+#define MAX_PATTERNS 64
 
 typedef struct {
     char text[MAX_LINE_LENGTH];
@@ -45,6 +46,7 @@ typedef struct {
     size_t line_no;
     size_t col_no;
     size_t word_no;
+    const char *query;
 
     LineItem *before;
     int before_count;
@@ -229,7 +231,7 @@ static void print_json_string(const char *s) {
  * Outputs a single MatchResult as one JSONL line.
  */
 static void print_match_json(const MatchResult *r, const char *filename,
-                             const char *pattern, int word_match) {
+                             int word_match) {
     fputs("{\"file\":", stdout);
     print_json_string(filename ? filename : "-");
     printf(",\"line\":%zu", r->line_no);
@@ -237,7 +239,7 @@ static void print_match_json(const MatchResult *r, const char *filename,
         printf(",\"col\":%zu,\"word\":%zu", r->col_no, r->word_no);
     }
     printf(",\"similarity\":%.4f,\"query\":", r->similarity);
-    print_json_string(pattern);
+    print_json_string(r->query);
     fputs(",\"text\":", stdout);
     print_json_string(r->line);
 
@@ -259,7 +261,7 @@ static void print_match_json(const MatchResult *r, const char *filename,
 }
 
 void process_chunk(LineItem *items, int count, const char *filename,
-                   const char *pattern, double threshold,
+                   const char *const *patterns, int pattern_count, double threshold,
                    int show_sim, int show_line_no, int show_filename,
                    int word_match, const char *const *delims, int delim_count,
                    int before_ctx, int after_ctx,
@@ -277,26 +279,42 @@ void process_chunk(LineItem *items, int count, const char *filename,
         if (local_results) {
             #pragma omp for nowait
             for (int i = 0; i < count; i++) {
-                double sim;
-                size_t col_no = 1;
-                size_t word_no = 1;
+                double best_sim = -1.0;
+                size_t best_col = 1;
+                size_t best_word = 1;
+                const char *best_query = patterns[0];
 
-                if (word_match) {
-                    WordMatchInfo info = tokenized_similarity(pattern, items[i].text, delims, delim_count);
-                    sim = info.similarity;
-                    col_no = info.col_no;
-                    word_no = info.word_no;
-                } else {
-                    sim = levenshtein_similarity(pattern, items[i].text);
+                for (int p = 0; p < pattern_count; p++) {
+                    double sim;
+                    size_t col_no = 1;
+                    size_t word_no = 1;
+
+                    if (word_match) {
+                        WordMatchInfo info = tokenized_similarity(patterns[p], items[i].text, delims, delim_count);
+                        sim = info.similarity;
+                        col_no = info.col_no;
+                        word_no = info.word_no;
+                    } else {
+                        sim = levenshtein_similarity(patterns[p], items[i].text);
+                    }
+
+                    if (sim > best_sim) {
+                        best_sim = sim;
+                        best_col = col_no;
+                        best_word = word_no;
+                        best_query = patterns[p];
+                        if (best_sim >= 1.0) break;
+                    }
                 }
 
-                if (sim >= threshold) {
+                if (best_sim >= threshold) {
                     MatchResult *mr = &local_results[local_count];
                     snprintf(mr->line, MAX_LINE_LENGTH, "%s", items[i].text);
-                    mr->similarity = sim;
+                    mr->similarity = best_sim;
                     mr->line_no = items[i].line_no;
-                    mr->col_no = col_no;
-                    mr->word_no = word_no;
+                    mr->col_no = best_col;
+                    mr->word_no = best_word;
+                    mr->query = best_query;
 
                     // Capture -B (before) context within the current chunk
                     mr->before = NULL;
@@ -347,7 +365,7 @@ void process_chunk(LineItem *items, int count, const char *filename,
 
     for (int i = 0; i < match_count; i++) {
         if (json_output) {
-            print_match_json(&results[i], filename, pattern, word_match);
+            print_match_json(&results[i], filename, word_match);
             *printed_any = 1;
             continue;
         }
@@ -403,7 +421,8 @@ void process_chunk(LineItem *items, int count, const char *filename,
     free_match_results(results, match_count);
 }
 
-int process_file(const char *filename, const char *pattern, double threshold,
+int process_file(const char *filename, const char *const *patterns, int pattern_count,
+                 double threshold,
                  int show_sim, int show_line_no, int show_filename,
                  int word_match, const char *const *delims, int delim_count,
                  int before_ctx, int after_ctx,
@@ -436,7 +455,7 @@ int process_file(const char *filename, const char *pattern, double threshold,
         count++;
 
         if (count == CHUNK_SIZE) {
-            process_chunk(items, count, filename, pattern, threshold,
+            process_chunk(items, count, filename, patterns, pattern_count, threshold,
                           show_sim, show_line_no, show_filename,
                           word_match, delims, delim_count, before_ctx, after_ctx,
                           json_output, printed_any);
@@ -445,7 +464,7 @@ int process_file(const char *filename, const char *pattern, double threshold,
     }
 
     if (count > 0) {
-        process_chunk(items, count, filename, pattern, threshold,
+        process_chunk(items, count, filename, patterns, pattern_count, threshold,
                       show_sim, show_line_no, show_filename,
                       word_match, delims, delim_count, before_ctx, after_ctx,
                       json_output, printed_any);
@@ -457,11 +476,12 @@ int process_file(const char *filename, const char *pattern, double threshold,
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-d delim]... [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] <pattern> [file...]\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-e pattern]... [-d delim]... [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] [pattern] [file...]\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (may also be passed as trailing arguments; reads stdin if omitted)\n");
     fprintf(stderr, "  -j <int>     Number of OpenMP worker threads (default: all cores)\n");
+    fprintf(stderr, "  -e <string>  Search pattern (repeatable, max %d; if specified, positional args are files)\n", MAX_PATTERNS);
     fprintf(stderr, "  -d <string>  Delimiter string for field-level matching (repeatable, supports UTF-8; implies -w)\n");
     fprintf(stderr, "  -A <int>     Print NUM lines of trailing context after matching lines\n");
     fprintf(stderr, "  -B <int>     Print NUM lines of leading context before matching lines\n");
@@ -474,7 +494,8 @@ void print_usage(const char *prog) {
 }
 
 int main(int argc, char *argv[]) {
-    const char *compare_string = NULL;
+    const char *patterns[MAX_PATTERNS];
+    int pattern_count = 0;
     const char *flag_filename = NULL;
     double threshold = 0.6;
     int show_similarity = 0;
@@ -488,7 +509,7 @@ int main(int argc, char *argv[]) {
     int json_output = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:d:A:B:C:Jsnwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:e:d:A:B:C:Jsnwh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -506,6 +527,17 @@ int main(int argc, char *argv[]) {
                     fprintf(stderr, "Error: Thread count must be a positive integer.\n");
                     return 1;
                 }
+                break;
+            case 'e':
+                if (optarg[0] == '\0') {
+                    fprintf(stderr, "Error: Pattern (-e) must not be empty.\n");
+                    return 1;
+                }
+                if (pattern_count >= MAX_PATTERNS) {
+                    fprintf(stderr, "Error: Too many patterns (max %d).\n", MAX_PATTERNS);
+                    return 1;
+                }
+                patterns[pattern_count++] = optarg;
                 break;
             case 'd':
                 if (optarg[0] == '\0') {
@@ -568,11 +600,13 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (optind >= argc) {
-        print_usage(argv[0]);
-        return 1;
+    if (pattern_count == 0) {
+        if (optind >= argc) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        patterns[pattern_count++] = argv[optind++];
     }
-    compare_string = argv[optind++];
 
     if (num_threads > 0) {
         omp_set_num_threads(num_threads);
@@ -585,13 +619,13 @@ int main(int argc, char *argv[]) {
     int exit_code = 0;
 
     if (total_files == 0) {
-        exit_code = process_file(NULL, compare_string, threshold,
+        exit_code = process_file(NULL, patterns, pattern_count, threshold,
                                  show_similarity, show_line_no, 0,
                                  word_match, delims, delim_count, before_ctx, after_ctx,
                                  json_output, &printed_any);
     } else {
         if (flag_filename) {
-            if (process_file(flag_filename, compare_string, threshold,
+            if (process_file(flag_filename, patterns, pattern_count, threshold,
                              show_similarity, show_line_no, show_filename,
                              word_match, delims, delim_count, before_ctx, after_ctx,
                              json_output, &printed_any) != 0) {
@@ -599,7 +633,7 @@ int main(int argc, char *argv[]) {
             }
         }
         for (int i = optind; i < argc; i++) {
-            if (process_file(argv[i], compare_string, threshold,
+            if (process_file(argv[i], patterns, pattern_count, threshold,
                              show_similarity, show_line_no, show_filename,
                              word_match, delims, delim_count, before_ctx, after_ctx,
                              json_output, &printed_any) != 0) {
