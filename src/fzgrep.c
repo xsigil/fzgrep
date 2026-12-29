@@ -62,7 +62,7 @@ typedef struct {
 } WordMatchInfo;
 
 /*
- * Levenshtein distance computation using dynamic single-row caching.
+ * Byte-level Levenshtein distance computation using dynamic single-row caching.
  * Time complexity: O(N*M), Space complexity: O(N)
  */
 size_t levenshtein_n(const char *a, const size_t length, const char *b, const size_t bLength) {
@@ -99,6 +99,144 @@ size_t levenshtein_n(const char *a, const size_t length, const char *b, const si
     return result;
 }
 
+/*
+ * Decodes a single UTF-8 code point starting at s (reading at most max_len bytes).
+ * Returns the number of bytes consumed (1..4) and writes the code point to *cp_out.
+ * Invalid or truncated UTF-8 bytes fall back to (0x10000000u | byte) and consume 1 byte,
+ * preventing infinite loops or crashes on corrupted Web streams.
+ */
+static size_t utf8_next(const unsigned char *s, size_t max_len, uint32_t *cp_out) {
+    if (max_len == 0) {
+        *cp_out = 0;
+        return 0;
+    }
+
+    unsigned char c0 = s[0];
+    if (c0 < 0x80) {
+        *cp_out = c0;
+        return 1;
+    }
+
+    if ((c0 & 0xE0) == 0xC0 && max_len >= 2 &&
+        (s[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x1F) << 6) |
+                      (uint32_t)(s[1] & 0x3F);
+        if (cp >= 0x80) {
+            *cp_out = cp;
+            return 2;
+        }
+    } else if ((c0 & 0xF0) == 0xE0 && max_len >= 3 &&
+               (s[1] & 0xC0) == 0x80 &&
+               (s[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x0F) << 12) |
+                      ((uint32_t)(s[1] & 0x3F) << 6) |
+                      (uint32_t)(s[2] & 0x3F);
+        if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+            *cp_out = cp;
+            return 3;
+        }
+    } else if ((c0 & 0xF8) == 0xF0 && max_len >= 4 &&
+               (s[1] & 0xC0) == 0x80 &&
+               (s[2] & 0xC0) == 0x80 &&
+               (s[3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x07) << 18) |
+                      ((uint32_t)(s[1] & 0x3F) << 12) |
+                      ((uint32_t)(s[2] & 0x3F) << 6) |
+                      (uint32_t)(s[3] & 0x3F);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            *cp_out = cp;
+            return 4;
+        }
+    }
+
+    *cp_out = 0x10000000u | (uint32_t)c0;
+    return 1;
+}
+
+/*
+ * Decodes a NUL-terminated UTF-8 string into an array of Unicode code points.
+ */
+static size_t utf8_decode(const char *src, uint32_t *out, size_t max_out) {
+    size_t byte_len = strlen(src);
+    size_t pos = 0;
+    size_t n = 0;
+
+    while (pos < byte_len && n < max_out) {
+        uint32_t cp;
+        size_t step = utf8_next((const unsigned char *)&src[pos], byte_len - pos, &cp);
+        out[n++] = cp;
+        pos += step;
+    }
+    return n;
+}
+
+/*
+ * Counts the number of UTF-8 characters (code points) in a byte slice of length byte_len.
+ */
+static size_t utf8_count_chars(const char *s, size_t byte_len) {
+    size_t pos = 0;
+    size_t chars = 0;
+
+    while (pos < byte_len) {
+        uint32_t dummy;
+        size_t step = utf8_next((const unsigned char *)&s[pos], byte_len - pos, &dummy);
+        pos += step;
+        chars++;
+    }
+    return chars;
+}
+
+/*
+ * Levenshtein distance computation on Unicode code point arrays.
+ * Time complexity: O(N*M), Space complexity: O(N)
+ */
+static size_t levenshtein_u32(const uint32_t *a, size_t length, const uint32_t *b, size_t bLength) {
+    if (a == b) return 0;
+    if (length == 0) return bLength;
+    if (bLength == 0) return length;
+
+    size_t *cache = calloc(length, sizeof(size_t));
+    if (!cache) return SIZE_MAX;
+
+    size_t index = 0, bIndex = 0, distance, bDistance, result;
+    uint32_t code;
+
+    while (index < length) {
+        cache[index] = index + 1;
+        index++;
+    }
+
+    while (bIndex < bLength) {
+        code = b[bIndex];
+        result = distance = bIndex++;
+        index = SIZE_MAX;
+
+        while (++index < length) {
+            bDistance = (code == a[index]) ? distance : distance + 1;
+            distance = cache[index];
+            cache[index] = result = distance > result
+                ? (bDistance > result ? result + 1 : bDistance)
+                : (bDistance > distance ? distance + 1 : bDistance);
+        }
+    }
+
+    free(cache);
+    return result;
+}
+
+double levenshtein_similarity_utf8(const char *str1, const char *str2) {
+    uint32_t cp1[MAX_LINE_LENGTH];
+    uint32_t cp2[MAX_LINE_LENGTH];
+    size_t len1 = utf8_decode(str1, cp1, MAX_LINE_LENGTH);
+    size_t len2 = utf8_decode(str2, cp2, MAX_LINE_LENGTH);
+    if (len1 == 0 && len2 == 0) return 1.0;
+
+    size_t distance = levenshtein_u32(cp1, len1, cp2, len2);
+    size_t max_len = len1 > len2 ? len1 : len2;
+
+    return 1.0 - ((double)distance / (double)max_len);
+}
+
 double levenshtein_similarity(const char *str1, const char *str2) {
     size_t len1 = strlen(str1);
     size_t len2 = strlen(str2);
@@ -111,7 +249,7 @@ double levenshtein_similarity(const char *str1, const char *str2) {
 }
 
 /*
- * Returns the length of a delimiter matching at line[i], or 0 if none match.
+ * Returns the byte length of a delimiter matching at line[i], or 0 if none match.
  */
 static size_t match_delim(const char *line, size_t len, size_t i,
                           const char *const *delims, int delim_count) {
@@ -126,40 +264,64 @@ static size_t match_delim(const char *line, size_t len, size_t i,
 
 /*
  * Splits the line into tokens using one or more delimiter strings (or ASCII
- * whitespace if delim_count == 0), finds the maximum similarity, and
- * records the 1-based column position (byte offset) and word/field index.
+ * whitespace if delim_count == 0), finds the maximum similarity, and records
+ * the 1-based column position and word/field index.
+ *
+ * - Default mode (utf8_mode == 0): col_no is 1-based byte offset.
+ * - UTF-8 mode   (utf8_mode == 1): col_no is 1-based character (code point) offset,
+ *   and token scanning advances strictly on UTF-8 character boundaries.
  */
 WordMatchInfo tokenized_similarity(const char *pattern, const char *line,
-                                   const char *const *delims, int delim_count) {
+                                   const char *const *delims, int delim_count,
+                                   int utf8_mode) {
     WordMatchInfo best = {0.0, 1, 1};
     size_t word_idx = 0;
     size_t i = 0;
+    size_t char_idx = 0;
     size_t len = strlen(line);
 
     while (i < len) {
         if (delim_count == 0) {
             while (i < len && (line[i] == ' ' || line[i] == '\t')) {
                 i++;
+                char_idx++;
             }
         } else {
             size_t dl;
             while (i < len && (dl = match_delim(line, len, i, delims, delim_count)) > 0) {
+                if (utf8_mode) {
+                    char_idx += utf8_count_chars(&line[i], dl);
+                }
                 i += dl;
             }
         }
         if (i >= len) break;
 
-        size_t start_col = i + 1;
+        size_t start_col = utf8_mode ? (char_idx + 1) : (i + 1);
         word_idx++;
 
         size_t start = i;
         if (delim_count == 0) {
             while (i < len && line[i] != ' ' && line[i] != '\t') {
-                i++;
+                if (utf8_mode) {
+                    uint32_t dummy;
+                    size_t step = utf8_next((const unsigned char *)&line[i], len - i, &dummy);
+                    i += step;
+                    char_idx++;
+                } else {
+                    i++;
+                }
             }
         } else {
             while (i < len && match_delim(line, len, i, delims, delim_count) == 0) {
-                i++;
+                if (utf8_mode) {
+                    uint32_t dummy;
+                    size_t step = utf8_next((const unsigned char *)&line[i], len - i, &dummy);
+                    i += step;
+                    char_idx++;
+                } else {
+                    i++;
+                }
             }
         }
         size_t token_len = i - start;
@@ -169,7 +331,9 @@ WordMatchInfo tokenized_similarity(const char *pattern, const char *line,
         memcpy(token, &line[start], token_len);
         token[token_len] = '\0';
 
-        double sim = levenshtein_similarity(pattern, token);
+        double sim = utf8_mode
+            ? levenshtein_similarity_utf8(pattern, token)
+            : levenshtein_similarity(pattern, token);
         if (sim > best.similarity) {
             best.similarity = sim;
             best.col_no = start_col;
@@ -265,7 +429,7 @@ void process_chunk(LineItem *items, int count, const char *filename,
                    int show_sim, int show_line_no, int show_filename,
                    int word_match, const char *const *delims, int delim_count,
                    int before_ctx, int after_ctx,
-                   int json_output, int *printed_any) {
+                   int json_output, int utf8_mode, int *printed_any) {
     MatchResult *results = malloc(sizeof(MatchResult) * count);
     if (!results) return;
 
@@ -290,12 +454,14 @@ void process_chunk(LineItem *items, int count, const char *filename,
                     size_t word_no = 1;
 
                     if (word_match) {
-                        WordMatchInfo info = tokenized_similarity(patterns[p], items[i].text, delims, delim_count);
+                        WordMatchInfo info = tokenized_similarity(patterns[p], items[i].text, delims, delim_count, utf8_mode);
                         sim = info.similarity;
                         col_no = info.col_no;
                         word_no = info.word_no;
                     } else {
-                        sim = levenshtein_similarity(patterns[p], items[i].text);
+                        sim = utf8_mode
+                            ? levenshtein_similarity_utf8(patterns[p], items[i].text)
+                            : levenshtein_similarity(patterns[p], items[i].text);
                     }
 
                     if (sim > best_sim) {
@@ -426,7 +592,7 @@ int process_file(const char *filename, const char *const *patterns, int pattern_
                  int show_sim, int show_line_no, int show_filename,
                  int word_match, const char *const *delims, int delim_count,
                  int before_ctx, int after_ctx,
-                 int json_output, int *printed_any) {
+                 int json_output, int utf8_mode, int *printed_any) {
     FILE *fp = filename ? fopen(filename, "r") : stdin;
     if (!fp) {
         fprintf(stderr, "Failed to open '%s': ", filename ? filename : "stdin");
@@ -458,7 +624,7 @@ int process_file(const char *filename, const char *const *patterns, int pattern_
             process_chunk(items, count, filename, patterns, pattern_count, threshold,
                           show_sim, show_line_no, show_filename,
                           word_match, delims, delim_count, before_ctx, after_ctx,
-                          json_output, printed_any);
+                          json_output, utf8_mode, printed_any);
             count = 0;
         }
     }
@@ -467,7 +633,7 @@ int process_file(const char *filename, const char *const *patterns, int pattern_
         process_chunk(items, count, filename, patterns, pattern_count, threshold,
                       show_sim, show_line_no, show_filename,
                       word_match, delims, delim_count, before_ctx, after_ctx,
-                      json_output, printed_any);
+                      json_output, utf8_mode, printed_any);
     }
 
     free(items);
@@ -476,7 +642,7 @@ int process_file(const char *filename, const char *const *patterns, int pattern_
 }
 
 void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-e pattern]... [-d delim]... [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] [pattern] [file...]\n", prog);
+    fprintf(stderr, "Usage: %s [-t threshold] [-f filename] [-j threads] [-e pattern]... [-d delim]... [-A num] [-B num] [-C num] [-J] [-s] [-n] [-w] [-u] [pattern] [file...]\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>   Similarity threshold between 0.0 and 1.0 (default: 0.6)\n");
     fprintf(stderr, "  -f <file>    Input file path (may also be passed as trailing arguments; reads stdin if omitted)\n");
@@ -490,6 +656,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  -s           Prefix output with similarity score\n");
     fprintf(stderr, "  -n           Prefix output with line number (with -w/-d: line:col:word:)\n");
     fprintf(stderr, "  -w           Word match mode: check similarity against space-delimited words\n");
+    fprintf(stderr, "  -u           UTF-8 mode: compute distance and column offsets by Unicode code points\n");
     fprintf(stderr, "  -h           Show this help message\n");
 }
 
@@ -507,9 +674,10 @@ int main(int argc, char *argv[]) {
     int before_ctx = 0;
     int after_ctx = 0;
     int json_output = 0;
+    int utf8_mode = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:f:j:e:d:A:B:C:Jsnwh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:f:j:e:d:A:B:C:Jsnwuh")) != -1) {
         switch (opt) {
             case 't':
                 threshold = atof(optarg);
@@ -591,6 +759,9 @@ int main(int argc, char *argv[]) {
             case 'w':
                 word_match = 1;
                 break;
+            case 'u':
+                utf8_mode = 1;
+                break;
             case 'h':
                 print_usage(argv[0]);
                 return 0;
@@ -622,13 +793,13 @@ int main(int argc, char *argv[]) {
         exit_code = process_file(NULL, patterns, pattern_count, threshold,
                                  show_similarity, show_line_no, 0,
                                  word_match, delims, delim_count, before_ctx, after_ctx,
-                                 json_output, &printed_any);
+                                 json_output, utf8_mode, &printed_any);
     } else {
         if (flag_filename) {
             if (process_file(flag_filename, patterns, pattern_count, threshold,
                              show_similarity, show_line_no, show_filename,
                              word_match, delims, delim_count, before_ctx, after_ctx,
-                             json_output, &printed_any) != 0) {
+                             json_output, utf8_mode, &printed_any) != 0) {
                 exit_code = 1;
             }
         }
@@ -636,7 +807,7 @@ int main(int argc, char *argv[]) {
             if (process_file(argv[i], patterns, pattern_count, threshold,
                              show_similarity, show_line_no, show_filename,
                              word_match, delims, delim_count, before_ctx, after_ctx,
-                             json_output, &printed_any) != 0) {
+                             json_output, utf8_mode, &printed_any) != 0) {
                 exit_code = 1;
             }
         }

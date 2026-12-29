@@ -160,7 +160,7 @@ out=$(printf "id\taple\t100\n" | "$BIN" -d '\t' -J -t 0.7 "apple")
 expected='{"file":"-","line":1,"col":4,"word":2,"similarity":0.8000,"query":"apple","text":"id\taple\t100","before":[],"after":[]}'
 assert_eq "Tab delimiter TSV (-d '\t' -J)" "$expected" "$out"
 
-# Test 23: Multiple UTF-8 delimiters for Japanese particle splitting
+# Test 23: Multiple UTF-8 delimiters for Japanese particle splitting (byte mode)
 out=$(echo "本日は株会社EXAMPLEの担当者と会議で会った。" | "$BIN" -d "、" -d "。" -d "は" -d "の" -d "と" -d "で" -J -t 0.3 "株式会社")
 expected='{"file":"-","line":1,"col":10,"word":2,"similarity":0.3750,"query":"株式会社","text":"本日は株会社EXAMPLEの担当者と会議で会った。","before":[],"after":[]}'
 assert_eq "Multiple UTF-8 delimiters (-d repeatable -J)" "$expected" "$out"
@@ -180,6 +180,23 @@ echo -e "none\nAddress" > "$TMP_DIR/e2.txt"
 out=$("$BIN" -e "所在地" -e "Address" -n -t 1.0 "$TMP_DIR/e1.txt" "$TMP_DIR/e2.txt")
 expected="$TMP_DIR/e1.txt:1:所在地"$'\n'"$TMP_DIR/e2.txt:2:Address"
 assert_eq "Multiple patterns (-e) with positional files (-n)" "$expected" "$out"
+
+# Test 27: UTF-8 mode (-u) prevents false byte-prefix matches on distinct characters
+out=$(printf "あ\nい\n" | "$BIN" -u -t 0.6 "あ")
+assert_eq "UTF-8 mode (-u) code point distance filters false byte match" "あ" "$out"
+
+# Test 28: UTF-8 mode (-u -w -n) outputs character-based column coordinates
+out=$(echo "挨拶 株式会社 営業部" | "$BIN" -u -w -n -t 0.7 "株式会杜")
+assert_eq "UTF-8 mode (-u -w -n) character column offset" "1:4:2:挨拶 株式会社 営業部" "$out"
+
+# Test 29: UTF-8 mode (-u -d -J) with Japanese delimiters outputs character col and code point similarity
+out=$(echo "本日は株会社の担当者と会った。" | "$BIN" -u -d "は" -d "の" -d "と" -d "。" -J -t 0.7 "株式会社")
+expected='{"file":"-","line":1,"col":4,"word":2,"similarity":0.7500,"query":"株式会社","text":"本日は株会社の担当者と会った。","before":[],"after":[]}'
+assert_eq "UTF-8 mode (-u -d -J) character col and similarity" "$expected" "$out"
+
+# Test 30: UTF-8 mode (-u) safely handles corrupted/non-UTF-8 bytes without crashing
+out=$(printf "\xff\xfeinvalid\n株式会社\n" | "$BIN" -u -t 1.0 "株式会社")
+assert_eq "UTF-8 mode (-u) fallback on invalid byte sequence" "株式会社" "$out"
 
 echo "================================="
 echo -e "Results: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
